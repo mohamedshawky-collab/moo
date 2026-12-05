@@ -10,6 +10,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.WebView;
 import android.webkit.WebSettings;
+import android.webkit.CookieManager;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
@@ -110,6 +111,10 @@ public class MarketCompatibilityTest {
                 assertTrue(web.getSettings().getJavaScriptEnabled());
                 assertFalse(web.getSettings().getAllowFileAccess());
                 assertFalse(web.getSettings().getAllowContentAccess());
+                assertFalse(web.getSettings().getAllowFileAccessFromFileURLs());
+                assertFalse(web.getSettings().getAllowUniversalAccessFromFileURLs());
+                assertFalse(web.getSettings().getDatabaseEnabled());
+                assertFalse(CookieManager.getInstance().acceptThirdPartyCookies(web));
                 assertEquals(WebSettings.MIXED_CONTENT_NEVER_ALLOW, web.getSettings().getMixedContentMode());
                 assertTrue(activity instanceof androidx.activity.OnBackPressedDispatcherOwner);
             });

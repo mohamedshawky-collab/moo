@@ -7,6 +7,7 @@ import androidx.activity.result.contract.ActivityResultContracts;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.graphics.Color;
+import android.graphics.Bitmap;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Build;
@@ -14,6 +15,8 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
 import android.webkit.CookieManager;
+import android.webkit.GeolocationPermissions;
+import android.webkit.PermissionRequest;
 import android.webkit.SafeBrowsingResponse;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
@@ -35,6 +38,7 @@ public class MainActivity extends ComponentActivity {
     private ProgressBar progressBar;
     private LinearLayout connectionMessage;
     private ValueCallback<Uri[]> pendingFiles;
+    private MarketDownloadController downloads;
     private final OnBackPressedCallback webBack = new OnBackPressedCallback(false) {
         @Override public void handleOnBackPressed() {
             webView.goBack();
@@ -45,6 +49,10 @@ public class MainActivity extends ComponentActivity {
                 Uri[] files = WebChromeClient.FileChooserParams.parseResult(
                         result.getResultCode(), result.getData());
                 completeFileSelection(areSafeSelectedFiles(files) ? files : null);
+            });
+    private final ActivityResultLauncher<Intent> downloadPicker = registerForActivityResult(
+            new ActivityResultContracts.StartActivityForResult(), result -> {
+                if (downloads != null) downloads.destinationResult(result.getResultCode(), result.getData());
             });
 
     @Override
@@ -112,12 +120,18 @@ public class MainActivity extends ComponentActivity {
     }
 
     private void configureWebView() {
+        WebView.setWebContentsDebuggingEnabled(false);
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
-        settings.setDatabaseEnabled(true);
+        settings.setDatabaseEnabled(false);
         settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(false);
+        settings.setAllowFileAccessFromFileURLs(false);
+        settings.setAllowUniversalAccessFromFileURLs(false);
+        settings.setGeolocationEnabled(false);
+        settings.setSafeBrowsingEnabled(true);
+        settings.setMediaPlaybackRequiresUserGesture(true);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         settings.setSupportMultipleWindows(false);
         settings.setJavaScriptCanOpenWindowsAutomatically(false);
@@ -126,9 +140,20 @@ public class MainActivity extends ComponentActivity {
         settings.setUserAgentString(settings.getUserAgentString() + " BSMMarketAndroid/3.0");
 
         CookieManager.getInstance().setAcceptCookie(true);
-        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
+        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, false);
+        downloads = new MarketDownloadController(this, webView, downloadPicker::launch);
+        webView.setDownloadListener(downloads::request);
 
         webView.setWebChromeClient(new WebChromeClient() {
+            @Override public void onPermissionRequest(PermissionRequest request) {
+                request.deny();
+            }
+
+            @Override public void onGeolocationPermissionsShowPrompt(String origin,
+                    GeolocationPermissions.Callback callback) {
+                callback.invoke(origin, false, false);
+            }
+
             @Override
             public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback,
                     FileChooserParams params) {
@@ -156,6 +181,10 @@ public class MainActivity extends ComponentActivity {
         });
 
         webView.setWebViewClient(new WebViewClient() {
+            @Override public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                downloads.navigationStarted();
+            }
+
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri uri = request.getUrl();
@@ -199,15 +228,7 @@ public class MainActivity extends ComponentActivity {
     }
 
     static boolean isAllowedHttpUri(Uri uri) {
-        if (uri == null) return false;
-        String scheme = uri.getScheme();
-        String host = uri.getHost();
-        if (scheme == null || host == null) return false;
-        boolean https = "https".equalsIgnoreCase(scheme);
-        boolean allowedHost = "bsm-properties.com".equalsIgnoreCase(host)
-                || "www.bsm-properties.com".equalsIgnoreCase(host);
-        return https && allowedHost && uri.getUserInfo() == null
-                && (uri.getPort() == -1 || uri.getPort() == 443);
+        return uri != null && MarketDownloadPolicy.isTrustedHttps(uri.toString());
     }
 
     static boolean areSafeSelectedFiles(Uri[] files) {
@@ -258,6 +279,7 @@ public class MainActivity extends ComponentActivity {
     @Override
     protected void onDestroy() {
         completeFileSelection(null);
+        if (downloads != null) downloads.destroy();
         if (webView != null) {
             webView.stopLoading();
             webView.setWebChromeClient(null);
