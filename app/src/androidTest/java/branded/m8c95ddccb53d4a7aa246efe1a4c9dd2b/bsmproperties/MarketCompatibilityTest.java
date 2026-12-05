@@ -11,12 +11,16 @@ import android.view.ViewGroup;
 import android.webkit.WebView;
 import android.webkit.WebSettings;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebViewClient;
 import androidx.test.platform.app.InstrumentationRegistry;
 import androidx.test.core.app.ActivityScenario;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import java.io.ByteArrayInputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import static org.junit.Assert.*;
@@ -25,6 +29,9 @@ import static org.junit.Assert.*;
 public class MarketCompatibilityTest {
     @Test public void documentChooserCanCancelAndOpenAgain() throws Exception {
         Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
+        String fixtureUrl = "https://bsm-properties.com/__android-test__/document-picker";
+        byte[] fixtureHtml = "<html><body><input id='market-picker-fixture' type='file'></body></html>"
+                .getBytes(StandardCharsets.UTF_8);
         try (ActivityScenario<MainActivity> scenario = ActivityScenario.launch(MainActivity.class)) {
             CountDownLatch pageLoaded = new CountDownLatch(1);
             scenario.onActivity(activity -> {
@@ -32,19 +39,34 @@ public class MarketCompatibilityTest {
                 web.stopLoading();
                 WebViewClient original = web.getWebViewClient();
                 web.setWebViewClient(new WebViewClient() {
+                    @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                        // Serve an actual HTTPS navigation without depending on the live site.
+                        boolean fixture = fixtureUrl.equals(request.getUrl().toString());
+                        return new WebResourceResponse(fixture ? "text/html" : "text/plain", "UTF-8",
+                                new ByteArrayInputStream(fixture ? fixtureHtml : new byte[0]));
+                    }
+
+                    @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                        return original.shouldOverrideUrlLoading(view, request);
+                    }
+
                     @Override public void onPageFinished(WebView view, String url) {
                         original.onPageFinished(view, url);
-                        if ("https://bsm-properties.com/".equals(view.getUrl())) pageLoaded.countDown();
+                        // A late callback from the activity's startup page is not fixture readiness.
+                        if (!fixtureUrl.equals(url) || !fixtureUrl.equals(view.getUrl())) return;
+                        view.evaluateJavascript("document.getElementById('market-picker-fixture') !== null", result -> {
+                            if ("true".equals(result) && fixtureUrl.equals(view.getUrl())) pageLoaded.countDown();
+                        });
                     }
                 });
-                web.loadDataWithBaseURL("https://bsm-properties.com/", "<input type='file'>", "text/html", "UTF-8", "https://bsm-properties.com/");
+                web.loadUrl(fixtureUrl);
             });
             assertTrue("The trusted test page must finish loading before opening its picker", pageLoaded.await(15, TimeUnit.SECONDS));
             for (int i = 0; i < 2; i++) {
                 CountDownLatch returned = new CountDownLatch(1);
                 scenario.onActivity(activity -> {
                     WebView web = findWebView(activity.getWindow().getDecorView());
-                    assertEquals("https://bsm-properties.com/", web.getUrl());
+                    assertEquals("The trusted HTTPS fixture must remain active", fixtureUrl, web.getUrl());
                     assertTrue("The trusted page must open its document picker", web.getWebChromeClient().onShowFileChooser(web, files -> {
                         assertNull(files);
                         returned.countDown();
