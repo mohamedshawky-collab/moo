@@ -732,7 +732,7 @@ def capture():
         return command(["adb", "-s", serial, *args], timeout=timeout, binary=binary)
 
     require(adb("shell", "getprop", "ro.kernel.qemu") == "1"
-            and adb("shell", "getprop", "ro.build.version.sdk") == "36", "Expected temporary API-36 emulator")
+            and adb("shell", "getprop", "ro.build.version.sdk") == "35", "Expected temporary API-35 emulator")
     require(not adb("shell", "pm", "list", "packages", PACKAGE),
             "Use a fresh emulator; do not replace an existing app installation")
     physical_size_readback = adb("shell", "wm", "size")
@@ -749,7 +749,7 @@ def capture():
     require(re.search(r"\bversionCode=105592229\b", package_dump)
             and re.search(r"\bversionName=3\.0\.3\b", package_dump), "Installed APK version identity mismatch")
     environment = {
-        "serial": serial, "api": 36, "package": PACKAGE, "versionCode": 105592229, "versionName": "3.0.3",
+        "serial": serial, "api": 35, "package": PACKAGE, "versionCode": 105592229, "versionName": "3.0.3",
         "physicalPixels": [WIDTH, HEIGHT], "physicalSizeReadback": physical_size_readback,
         "displaySizeOverrideApplied": False, "avdProfile": "pixel_2", "displayProfiles": {},
         "buildFingerprint": adb("shell", "getprop", "ro.build.fingerprint"),
