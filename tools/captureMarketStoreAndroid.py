@@ -60,8 +60,8 @@ HOME_BODY = {
     "fr": "Des étapes réfléchies pour les professionnels",
 }
 DETAIL_LABEL = {"en": "Project details", "ar": "تفاصيل المشروع", "fr": "Détails du projet"}
-# Exact title on the owner's supplied BSM-2026-0001 reference; never inferred from a generic card.
-PROJECT_HEADING = "Equipped ladies’ salon in Ajman for AED 55,000"
+# Exact detail h1 observed in the real qualified app; the listing-card title differs.
+PROJECT_HEADING = "Fitted ladies’ salon for sale in Ajman for AED 55,000"
 NAV = {
     "en": (("Projects",), ("Services",), ("Business valuation", "Valuation"),
            ("Business consultations", "Advice"), ("Sell your business", "Sell business")),
@@ -531,7 +531,8 @@ def capture():
     for shot_index, (name, kind, language, path, profile) in enumerate(shots):
         print(f"Opening {name}: {ORIGIN + path}", flush=True)
         record = {"name": name, "kind": kind, "language": language, "url": ORIGIN + path,
-                  "status": "pending", "profile": profile, "imagesVisuallyReviewed": False, "scrollActions": []}
+                  "status": "pending", "profile": profile, "imagesVisuallyReviewed": False,
+                  "scrollActions": [], "sampleFailures": []}
         last_png, last_xml = None, None
         emulator_unavailable = False
         try:
@@ -551,8 +552,12 @@ def capture():
                 }
                 active_profile = profile
             record["display"] = environment["displayProfiles"][profile]
-            adb("shell", "am", "start", "-W", "-S", "-n", PACKAGE + "/.MainActivity",
-                "-a", "android.intent.action.VIEW", "-d", ORIGIN + path, timeout=35)
+            # The qualified manifest is singleTop and onNewIntent safely loads a trusted
+            # URL in its existing WebView. Force-stop only the initial fresh launch.
+            launch_flags = ["-S"] if shot_index == 0 else []
+            record["launchStrategy"] = "initial_force_stop" if shot_index == 0 else "requested_singleTop_reuse"
+            record["launchOutput"] = adb("shell", "am", "start", "-W", *launch_flags, "-n", PACKAGE + "/.MainActivity",
+                "-a", "android.intent.action.VIEW", "-d", ORIGIN + path, timeout=35)[-2000:]
             started, previous, stable_frames, last_reason = time.monotonic(), None, 0, "waiting for content"
             ready, proof, masks, comparison_digest, stability_verified = False, {}, [], None, False
             # Preserve real pixels even if accessibility setup cannot complete.
@@ -563,19 +568,52 @@ def capture():
             time.sleep(12)  # Let the cold WebView settle before its first accessibility query.
             dump_attempt = 0
             while time.monotonic() - started < 75:
+                remaining = 75 - (time.monotonic() - started)
+                if remaining < 20:
+                    record["accessibilityBudgetRemainingSeconds"] = round(remaining, 2)
+                    break  # Do not start a query with less than connect+idle+dump allowance.
                 # Keep a failure PNG before the potentially blocking UIAutomator call;
                 # refresh it after XML below so an accepted frame still follows its proof.
                 last_png = adb("exec-out", "screencap", "-p", binary=True)
                 require(png_dimensions(last_png) == (WIDTH, HEIGHT), "Raw screenshot is not 1080x1920")
+                remaining = 75 - (time.monotonic() - started)
+                if remaining < 20:
+                    record["accessibilityBudgetRemainingSeconds"] = round(remaining, 2)
+                    last_xml, ready, comparison_digest = None, False, None
+                    break  # This new diagnostic PNG has no matching XML proof.
                 dump_attempt += 1
                 dump_path = f"/sdcard/bsm-store-capture-{name}-{dump_attempt:02d}.xml"
                 last_xml = None
-                dump_budget = min(30, max(1, 75 - (time.monotonic() - started)))
-                adb("shell", "uiautomator", "dump", dump_path, timeout=dump_budget)
-                # A failed idle wait may return without writing: a unique path prevents
-                # stale XML from a preceding frame/route satisfying current readiness.
-                last_xml = adb("exec-out", "cat", dump_path, binary=True)
-                nodes = nodes_from(last_xml)
+                dump_budget = min(30, 75 - (time.monotonic() - started))
+                dump_output = ""
+                try:
+                    dump_output = adb("shell", "uiautomator", "dump", dump_path, timeout=dump_budget)
+                    # exec-out may return cat's missing-file message with host exit0.
+                    # Parse only a fresh path; an idle/missing sample can retry in budget.
+                    last_xml = adb("exec-out", "cat", dump_path, binary=True)
+                    nodes = nodes_from(last_xml)
+                except (subprocess.TimeoutExpired, subprocess.CalledProcessError, ET.ParseError) as sample_error:
+                    prefix = name + "-sample-" + str(dump_attempt).zfill(2)
+                    (OUT / (prefix + ".diagnostic.png")).write_bytes(last_png)
+                    failure = {"attempt": dump_attempt, "at": now(), "elapsedSeconds": round(time.monotonic() - started, 2),
+                               "reason": str(sample_error), "dumpPath": dump_path, "dumpOutput": dump_output[-2000:],
+                               "diagnosticPng": prefix + ".diagnostic.png", "diagnosticPngSha256": sha(last_png)}
+                    if last_xml:
+                        (OUT / (prefix + ".xml-output.txt")).write_bytes(last_xml[:4000])
+                        failure["xmlOutputDiagnostic"] = prefix + ".xml-output.txt"
+                    for key in ("stdout", "stderr"):
+                        value = getattr(sample_error, key, None)
+                        if value:
+                            failure["command" + key.title()] = (value.decode("utf-8", errors="replace") if isinstance(value, bytes) else str(value))[-2000:]
+                    record["sampleFailures"].append(failure)
+                    last_xml, ready, proof, stable_frames, previous, comparison_digest = None, False, {}, 0, None, None
+                    last_reason = "fresh accessibility sample unavailable: " + str(sample_error)
+                    require(adb("get-state", timeout=5) == "device", "emulator unavailable after accessibility sample failure")
+                    print(f"  {name}: accessibility sample {dump_attempt} unavailable; retry only within route budget", flush=True)
+                    remaining = 75 - (time.monotonic() - started)
+                    if remaining > 0:
+                        time.sleep(min(2, remaining))
+                    continue
                 views = [node for node in nodes if node["package"] == PACKAGE and visible(node)
                          and node["class"] == "android.webkit.WebView"]
                 if views:
@@ -610,7 +648,7 @@ def capture():
                     stable_frames, previous = 0, None
                 print(f"  {name}: {last_reason}; elapsed={int(time.monotonic() - started)}s", flush=True)
                 time.sleep(2)
-            else:
+            if not stability_verified:
                 require(ready and comparison_digest is not None and time.monotonic() - started >= 12,
                         "Timed out waiting for verified visible route and controls: " + last_reason)
                 # Motion outside the two narrow masks is never hidden or edited. Preserve
