@@ -1,0 +1,618 @@
+#!/usr/bin/env python3
+"""Capture the real, qualified Android app; no product/fixture/browser injection."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+import zipfile
+import zlib
+
+REPOSITORY = "mohamedshawky-collab/moo"
+NATIVE_COMMIT = "6e1190d53ef40dd9748974d9b84749ebb4b1379c"
+RELEASE_BRANCH = "codex/market-android-free-update-20261209-8aebad885126"
+CAPTURE_REF = "refs/heads/capture/market-play-20261209-8aebad885126"
+CAPTURE_FILES = {".github/workflows/android-store-capture.yml", "tools/captureMarketStoreAndroid.py"}
+RUN_ID, ARTIFACT_ID = 48224560695, 16247910351
+ZIP_SHA = "de16c947c62778a1da48137db05dacf2499f6b2723204b571eb18de9f2c3ab5a"
+ZIP_BYTES = 5225862
+APK_ENTRY = "outputs/apk/debug/app-debug.apk"
+APK_SHA = "8e680c64acf6491aec1a101a877d889d27d97a4b8c59cc42c9bb9a6d06875359"
+APK_BYTES = 2809773
+PACKAGE = "branded.m8c95ddccb53d4a7aa246efe1a4c9dd2b.bsmproperties"
+ORIGIN = "https://bsm-properties.com"
+WIDTH, HEIGHT, DENSITY = 1080, 1920, 440
+DISPLAY_PROFILES = {
+    "phone": {"densityDpi": 440, "listingGroup": "phone"},
+    "tablet-600dp": {"densityDpi": 288, "listingGroup": "seven_inch_tablet"},
+    "tablet-800dp": {"densityDpi": 216, "listingGroup": "ten_inch_tablet"},
+}
+OUT, WORK = Path("capture-output"), Path("capture-work")
+APK = WORK / "app-debug-qualified-6e1190d5.apk"
+PUBLIC_REF = re.compile(r"\bBSM\s*[-–—]\s*\d{4}\s*[-–—]\s*\d{3,}\b", re.I)
+HOME_BODY = {
+    "en": "Considered steps for business professionals",
+    "ar": "خطوات مدروسة، لعالم أعمال المحترفين",
+    "fr": "Des étapes réfléchies pour les professionnels",
+}
+DETAIL_LABEL = {"en": "Project details", "ar": "تفاصيل المشروع", "fr": "Détails du projet"}
+# Exact title on the owner's supplied BSM-2026-0001 reference; never inferred from a generic card.
+PROJECT_HEADING = "Equipped ladies’ salon in Ajman for AED 55,000"
+NAV = {
+    "en": (("Projects",), ("Services",), ("Business valuation", "Valuation"),
+           ("Business consultations", "Advice"), ("Sell your business", "Sell business")),
+    "ar": (("المشاريع",), ("الخدمات",), ("تقييم الأعمال",), ("استشارات",), ("بيع مشروعك",)),
+    "fr": (("Projets",), ("Services",), ("Évaluation d’entreprise", "Estimer"),
+           ("Consultations", "Conseils"), ("Vendre votre entreprise", "Vendre")),
+}
+ERRORS = ("BSM MARKET could not connect", "تعذر الاتصال بـ BSM MARKET",
+          "Could not reach the account service", "Service de compte indisponible",
+          "Web page not available", "net::ERR_", "Verify you are human", "Just a moment...")
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def now():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def save(name, value):
+    OUT.mkdir(exist_ok=True)
+    (OUT / name).write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def command(args, timeout=30, binary=False):
+    result = subprocess.run(args, capture_output=True, timeout=timeout, check=True)
+    return result.stdout if binary else result.stdout.decode("utf-8", errors="replace").strip()
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, request, fp, code, message, headers, newurl):
+        return None
+
+
+HTTP = urllib.request.build_opener(NoRedirect)
+
+
+def request_once(url, headers=None, limit=4_000_000):
+    request = urllib.request.Request(url, headers=headers or {})
+    try:
+        with HTTP.open(request, timeout=40) as response:
+            data = response.read(limit + 1)
+            require(len(data) <= limit, "Response exceeded its expected size bound")
+            return data, None
+    except urllib.error.HTTPError as error:
+        if error.code in (301, 302, 303, 307, 308):
+            return None, urllib.parse.urljoin(url, error.headers.get("Location", ""))
+        raise RuntimeError(f"HTTP {error.code} from {urllib.parse.urlsplit(url).hostname}") from None
+
+
+def public_download(url, allowed_host, limit):
+    for _ in range(5):
+        parsed = urllib.parse.urlsplit(url)
+        require(parsed.scheme == "https" and not parsed.username and not parsed.password
+                and parsed.port in (None, 443) and allowed_host(parsed.hostname or ""),
+                "Unexpected download origin")
+        data, redirect = request_once(url, {"Cache-Control": "no-cache"}, limit)
+        if redirect is None:
+            return data, url
+        url = redirect
+    raise RuntimeError("Too many redirects")
+
+
+def github_json(endpoint):
+    token = os.environ.get("GH_TOKEN", "")
+    require(bool(token), "The read-only GitHub Actions token is required for artifact retrieval")
+    data, redirect = request_once("https://api.github.com/" + endpoint, {
+        "Authorization": "Bearer " + token,
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "BSM-MARKET-qualified-native-capture",
+    })
+    require(redirect is None, "GitHub metadata unexpectedly redirected")
+    return json.loads(data)
+
+
+def configuration():
+    revision = os.environ.get("BSM_CAPTURE_FRONTEND_REVISION", "")
+    project_path = os.environ.get("BSM_CAPTURE_PROJECT_PATH", "")
+    require(re.fullmatch(r"[a-f0-9]{40}", revision) is not None,
+            "Set the approved, published frontend sourceRevision before pushing the capture branch")
+    require(re.fullmatch(r"/project/[A-Za-z0-9][A-Za-z0-9._~-]{0,100}", project_path) is not None,
+            "Set the currently observed canonical public /project/... path before pushing")
+    require(os.environ.get("GITHUB_REPOSITORY") == REPOSITORY
+            and os.environ.get("GITHUB_REF") == CAPTURE_REF, "Capture must run only on its isolated branch")
+    return revision, project_path
+
+
+def frontend_release(expected):
+    url = ORIGIN + "/.well-known/bsm-market-ui-release.json?native-capture=" + str(time.time_ns())
+    data, final_url = public_download(url, lambda host: host in ("bsm-properties.com", "www.bsm-properties.com"), 100_000)
+    release = json.loads(data)
+    require(release.get("schema") == "bsm.market.ui-public.v1"
+            and release.get("sourceRevision") == expected,
+            "Live frontend does not match the required new reviewed revision; no capture is accepted")
+    require(bool(release.get("releaseId")) and re.fullmatch(r"[a-f0-9]{64}", release.get("sourceDigest", "")),
+            "Live frontend release marker is incomplete")
+    return {"document": release, "responseSha256": sha(data), "readAt": now(),
+            "url": final_url.split("?", 1)[0]}
+
+
+def prepare():
+    revision, project_path = configuration()
+    command(["git", "merge-base", "--is-ancestor", NATIVE_COMMIT, "HEAD"])
+    changed = set(command(["git", "diff", "--name-only", NATIVE_COMMIT, "HEAD"]).splitlines())
+    require(changed == CAPTURE_FILES, "Capture branch differs from qualified native source outside the two capture files")
+    release_ref = github_json(f"repos/{REPOSITORY}/git/ref/heads/{RELEASE_BRANCH}")
+    require(release_ref.get("object", {}).get("sha") == NATIVE_COMMIT, "The release branch no longer has the immutable qualified head")
+    run = github_json(f"repos/{REPOSITORY}/actions/runs/{RUN_ID}")
+    require(run.get("head_sha") == NATIVE_COMMIT and run.get("head_branch") == RELEASE_BRANCH
+            and run.get("event") == "push" and run.get("status") == "completed"
+            and run.get("conclusion") == "success", "Qualified run identity/result mismatch")
+    artifact = github_json(f"repos/{REPOSITORY}/actions/artifacts/{ARTIFACT_ID}")
+    require(artifact.get("id") == ARTIFACT_ID and artifact.get("name") == "market-android-qualification"
+            and artifact.get("size_in_bytes") == ZIP_BYTES and artifact.get("digest") == "sha256:" + ZIP_SHA
+            and artifact.get("expired") is False
+            and artifact.get("workflow_run", {}).get("id") == RUN_ID
+            and artifact.get("workflow_run", {}).get("head_sha") == NATIVE_COMMIT,
+            "Qualified artifact metadata mismatch or artifact expired")
+    token = os.environ["GH_TOKEN"]
+    raw, redirect = request_once(
+        f"https://api.github.com/repos/{REPOSITORY}/actions/artifacts/{ARTIFACT_ID}/zip",
+        {"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
+         "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "BSM-MARKET-qualified-native-capture"},
+        ZIP_BYTES)
+    if redirect:
+        # Never forward GitHub authorization to the signed artifact-storage URL.
+        raw, _ = public_download(redirect, lambda host: any(
+            host == suffix or host.endswith("." + suffix)
+            for suffix in ("blob.core.windows.net", "actions.githubusercontent.com", "githubusercontent.com")),
+            ZIP_BYTES)
+    require(len(raw) == ZIP_BYTES and sha(raw) == ZIP_SHA, "Downloaded ZIP bytes/digest mismatch")
+    WORK.mkdir(exist_ok=True)
+    archive = WORK / "qualified-build.zip"
+    archive.write_bytes(raw)
+    with zipfile.ZipFile(archive) as bundle:
+        require(bundle.getinfo(APK_ENTRY).file_size == APK_BYTES, "Unexpected qualified APK entry size")
+        apk = bundle.read(APK_ENTRY)
+    require(len(apk) == APK_BYTES and sha(apk) == APK_SHA, "Qualified APK bytes/digest mismatch")
+    APK.write_bytes(apk)
+    live = frontend_release(revision)
+    save("input-evidence.json", {
+        "repository": REPOSITORY, "captureCommit": command(["git", "rev-parse", "HEAD"]),
+        "nativeCommit": NATIVE_COMMIT, "releaseBranchUnchanged": True, "captureOnlyFiles": sorted(changed),
+        "qualifiedRunId": RUN_ID, "qualifiedArtifactId": ARTIFACT_ID,
+        "zipBytes": ZIP_BYTES, "zipSha256": ZIP_SHA, "apkBytes": APK_BYTES, "apkSha256": APK_SHA,
+        "apkVariant": "qualified-debug", "projectPath": project_path, "frontend": live,
+        "preparedAt": now(), "publication": "not_performed",
+    })
+    print("Verified isolated capture source, qualified APK and required live frontend.", flush=True)
+
+
+def normalize(value):
+    return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+
+
+def nodes_from(xml):
+    root = ET.fromstring(xml)
+    nodes = []
+    for index, node in enumerate(root.iter("node")):
+        bounds = [int(value) for value in re.findall(r"-?\d+", node.get("bounds", ""))]
+        nodes.append({"nodeIndex": index, "text": node.get("text", ""),
+                      "contentDescription": node.get("content-desc", ""),
+                      "resourceId": node.get("resource-id", ""), "class": node.get("class", ""),
+                      "package": node.get("package", ""), "clickable": node.get("clickable") == "true",
+                      "enabled": node.get("enabled") == "true", "visibleToUser": node.get("visible-to-user"),
+                      "bounds": bounds if len(bounds) == 4 else None})
+    return nodes
+
+
+def visible(node):
+    bounds = node["bounds"]
+    return bool(bounds and node["visibleToUser"] != "false"
+                and 0 <= bounds[0] < bounds[2] <= WIDTH and 0 <= bounds[1] < bounds[3] <= HEIGHT)
+
+
+def has_label(node, label):
+    return normalize(label) in (normalize(node["text"]), normalize(node["contentDescription"]))
+
+
+def browse_landmarks(nodes):
+    app_nodes = [node for node in nodes if node["package"] == PACKAGE and visible(node)]
+    filters = [node for node in app_nodes if node["clickable"] and node["enabled"]
+               and has_label(node, "Filter results")]
+    references = [(node, match.group(0)) for node in app_nodes
+                  if (match := PUBLIC_REF.search(node["text"] + " " + node["contentDescription"]))]
+    return filters, references
+
+
+def browse_scroll_gesture(nodes, count):
+    """Bound real swipes to the app viewport; keep the results control beside the first card."""
+    if count >= 8:
+        return None
+    filters, references = browse_landmarks(nodes)
+    if filters and references:
+        return None
+    views = [node for node in nodes if node["package"] == PACKAGE and visible(node)
+             and node["class"] == "android.webkit.WebView"]
+    if not views:
+        return None
+    x0, y0, x1, y1 = views[0]["bounds"]
+    x, start_y = (x0 + x1) // 2, min(y1 - 100, int(HEIGHT * 0.67))
+    if filters:
+        # Stop once the real results control is near the top; do not scroll it away
+        # while waiting for the first card/reference to load below it.
+        distance = min(420, filters[0]["bounds"][1] - max(y0 + 100, 200))
+        if distance < 60:
+            return None
+        end_y, reason = start_y - distance, "bring observed Filter results and first card into view"
+    elif references:
+        # A small reversal recovers the immediately preceding results toolbar if overshot.
+        start_y, end_y, reason = max(y0 + 140, 480), max(y0 + 140, 480) + 240, "recover results toolbar above observed card"
+    else:
+        end_y, reason = start_y - 420, "seek actual results toolbar below browse hero/search"
+    if not (y0 + 40 <= min(start_y, end_y) < max(start_y, end_y) <= y1 - 80):
+        return None
+    return {"coordinates": [x, start_y, x, end_y, 650], "reason": reason,
+            "observedFilterBounds": filters[0]["bounds"] if filters else None,
+            "observedReference": references[0][1] if references else None}
+
+
+def bottom_controls(nodes, language):
+    # Exact labels on separate interactive nodes; text in a paragraph/ancestor is not a tab.
+    controls = []
+    for alternatives in NAV[language]:
+        matches = [node for node in nodes if node["package"] == PACKAGE and visible(node)
+                   and node["clickable"] and node["enabled"] and node["bounds"][1] >= HEIGHT * 0.70
+                   and any(has_label(node, label) for label in alternatives)]
+        if len(matches) != 1:
+            return None, "each bottom tab needs one distinct visible, enabled, clickable node"
+        controls.append(matches[0])
+    if len({node["nodeIndex"] for node in controls}) != 5:
+        return None, "the five tab labels do not identify five separate controls"
+    rectangles = [node["bounds"] for node in controls]
+    ordered = sorted(rectangles, key=lambda bounds: bounds[0])
+    if any(not (40 <= x1 - x0 <= WIDTH * 0.30 and 48 <= y1 - y0 <= HEIGHT * 0.18)
+           for x0, y0, x1, y1 in rectangles):
+        return None, "bottom control dimensions are inconsistent with the tab bar"
+    if (max(bounds[1] for bounds in rectangles) - min(bounds[1] for bounds in rectangles) > 20
+            or max(bounds[3] for bounds in rectangles) - min(bounds[3] for bounds in rectangles) > 20
+            or ordered[0][0] > WIDTH * 0.12 or ordered[-1][2] < WIDTH * 0.88
+            or any(left[2] > right[0] or right[0] - left[2] > WIDTH * 0.12
+                   for left, right in zip(ordered, ordered[1:]))):
+        return None, "five controls are not a distinct consistent bottom row"
+    expected_order = list(reversed(rectangles)) if language == "ar" else rectangles
+    if ordered != expected_order:
+        return None, "bottom control order differs from the localized source navigation"
+    return controls, "five distinct visible interactive bottom controls verified"
+
+
+def readiness(nodes, kind, language, project_path):
+    app_nodes = [node for node in nodes if node["package"] == PACKAGE and visible(node)]
+    all_text = " ".join(node["text"] + " " + node["contentDescription"] for node in app_nodes)
+    text = normalize(all_text)
+    for error in ERRORS:
+        if normalize(error) in text:
+            return False, "visible connection/service/challenge error", {}
+    if not any(node["class"] == "android.webkit.WebView" for node in app_nodes):
+        return False, "real app WebView is not visible", {}
+    controls, reason = bottom_controls(app_nodes, language)
+    if controls is None:
+        return False, reason, {}
+    if any(node["class"].endswith("ProgressBar") and node["bounds"]
+           and node["bounds"][3] - node["bounds"][1] <= 12
+           and node["bounds"][2] - node["bounds"][0] >= WIDTH / 2
+           and node["bounds"][1] < 160 for node in nodes):
+        return False, "Android loading indicator is visible", {}
+    landmarks = []
+    if kind == "account":
+        email = {"en": "Email address", "ar": "البريد الإلكتروني", "fr": "Adresse e-mail"}[language]
+        password = {"en": "Password", "ar": "كلمة المرور", "fr": "Mot de passe"}[language]
+        landmarks = ["BSM Client", email, password]
+        ready = all(any(has_label(node, label) for node in app_nodes) for label in landmarks)
+    elif kind == "browse":
+        filters, references = browse_landmarks(app_nodes)
+        landmarks = ["Filter results"] + ([references[0][1]] if references else [])
+        ready = len(filters) == 1 and bool(references)
+    elif kind == "project":
+        # This route must identify the requested record AND the detail-only toolbar.
+        # A browse card containing a public reference alone cannot satisfy this.
+        landmarks = [project_path.rsplit("/", 1)[1], DETAIL_LABEL[language], PROJECT_HEADING]
+        ready = all(any(has_label(node, label) for node in app_nodes) for label in landmarks)
+    elif kind == "services":
+        landmarks = ["Business services with BSM"]
+        ready = any(has_label(node, landmarks[0]) for node in app_nodes)
+    else:
+        landmarks = [HOME_BODY[language]]
+        ready = any(has_label(node, landmarks[0]) for node in app_nodes)
+    proof = {"bottomControls": controls, "routeLandmarks": landmarks}
+    return ready, "expected route content is visible" if ready else "route content has not appeared", proof
+
+
+def png_dimensions(data):
+    require(data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24, "screencap did not produce a PNG")
+    return struct.unpack(">II", data[16:24])
+
+
+def decoded_pixels(data):
+    """Decode bounded, non-interlaced 8-bit RGB/RGBA screencap PNGs without extra packages."""
+    require(png_dimensions(data) == (WIDTH, HEIGHT), "Unexpected comparison frame size")
+    offset, compressed, channels, ended = 8, bytearray(), None, False
+    while offset + 12 <= len(data):
+        length = struct.unpack(">I", data[offset:offset + 4])[0]
+        kind = data[offset + 4:offset + 8]
+        end = offset + 8 + length
+        require(end + 4 <= len(data), "Truncated comparison PNG chunk")
+        payload = data[offset + 8:end]
+        require(zlib.crc32(kind + payload) & 0xffffffff == struct.unpack(">I", data[end:end + 4])[0],
+                "Comparison PNG checksum mismatch")
+        if kind == b"IHDR":
+            require(length == 13, "Invalid comparison PNG header")
+            width, height, depth, color, compression, filtering, interlace = struct.unpack(">IIBBBBB", payload)
+            require((width, height) == (WIDTH, HEIGHT) and depth == 8 and color in (2, 6)
+                    and compression == filtering == interlace == 0, "Unsupported screencap PNG pixel format")
+            channels = 3 if color == 2 else 4
+        elif kind == b"IDAT":
+            compressed.extend(payload)
+        elif kind == b"IEND":
+            ended = True
+            break
+        offset = end + 4
+    require(channels is not None and ended, "Incomplete comparison PNG")
+    stride = WIDTH * channels
+    expected = (stride + 1) * HEIGHT
+    decoder = zlib.decompressobj()
+    raw = decoder.decompress(compressed, expected + 1)
+    require(len(raw) == expected and decoder.eof and not decoder.unused_data and not decoder.unconsumed_tail,
+            "Comparison PNG decompressed size mismatch")
+    previous, rows = bytearray(stride), []
+    for y in range(HEIGHT):
+        start = y * (stride + 1)
+        method, row = raw[start], bytearray(raw[start + 1:start + 1 + stride])
+        require(0 <= method <= 4, "Unsupported comparison PNG row filter")
+        if method:
+            for x in range(stride):
+                left = row[x - channels] if x >= channels else 0
+                up, upper_left = previous[x], previous[x - channels] if x >= channels else 0
+                if method == 1:
+                    predictor = left
+                elif method == 2:
+                    predictor = up
+                elif method == 3:
+                    predictor = (left + up) // 2
+                else:
+                    p = left + up - upper_left
+                    distances = (abs(p - left), abs(p - up), abs(p - upper_left))
+                    predictor = (left, up, upper_left)[distances.index(min(distances))]
+                row[x] = (row[x] + predictor) & 255
+        rows.append(row)
+        previous = row
+    return channels, rows
+
+
+def comparison_masks(nodes):
+    # Only the source's small animated header logo link and the observed SystemUI clock.
+    # Ambiguous/missing bounds mean no exclusion, never an expanded header/body mask.
+    logos = [node for node in nodes if node["package"] == PACKAGE and visible(node)
+             and node["clickable"] and node["enabled"] and has_label(node, "BSM MARKET")
+             and 40 <= node["bounds"][1] < node["bounds"][3] <= 360
+             and 60 <= node["bounds"][2] - node["bounds"][0] <= 220
+             and 60 <= node["bounds"][3] - node["bounds"][1] <= 220
+             and 0.80 <= (node["bounds"][2] - node["bounds"][0]) /
+                 (node["bounds"][3] - node["bounds"][1]) <= 1.25]
+    clocks = [node for node in nodes if node["package"] == "com.android.systemui" and visible(node)
+              and node["resourceId"] == "com.android.systemui:id/clock"
+              and node["bounds"][3] <= 120 and node["bounds"][2] - node["bounds"][0] <= 260]
+    masks = []
+    for kind, matches in (("animated_header_logo_link", logos), ("system_status_clock", clocks)):
+        if len(matches) == 1:
+            masks.append({"kind": kind, "bounds": matches[0]["bounds"],
+                          "nodeIndex": matches[0]["nodeIndex"], "resourceId": matches[0]["resourceId"]})
+    return masks
+
+
+def comparison_signature(data, nodes):
+    channels, rows = decoded_pixels(data)
+    masks = comparison_masks(nodes)
+    rectangles = sorted(mask["bounds"] for mask in masks)
+    digest = hashlib.sha256(json.dumps({"channels": channels, "excludedRectangles": rectangles}, sort_keys=True).encode())
+    for y, row in enumerate(rows):
+        intervals = sorted((x0, x1) for x0, y0, x1, y1 in rectangles if y0 <= y < y1)
+        start = 0
+        for x0, x1 in intervals:
+            if x0 > start:
+                digest.update(row[start * channels:x0 * channels])
+            start = max(start, x1)
+        digest.update(row[start * channels:])
+    return digest.hexdigest(), masks
+
+
+def capture_shots(project_path, review_locales):
+    shots = [
+        ("en-home", "home", "en", "/", "phone"),
+        ("en-browse", "browse", "en", "/?all=1", "phone"),
+        ("en-project", "project", "en", project_path, "phone"),
+        ("en-services", "services", "en", "/services", "phone"),
+        ("en-bsm-client", "account", "en", "/account?lang=en", "phone"),
+    ]
+    if review_locales:
+        shots += [("ar-home", "home", "ar", "/ar", "phone"),
+                  ("ar-bsm-client", "account", "ar", "/account?lang=ar", "phone"),
+                  ("fr-home", "home", "fr", "/fr", "phone"),
+                  ("fr-bsm-client", "account", "fr", "/account?lang=fr", "phone")]
+    for profile in ("tablet-600dp", "tablet-800dp"):
+        shots += [(profile + "-en-" + kind, kind, "en", path, profile)
+                  for kind, path in (("home", "/"), ("browse", "/?all=1"), ("project", project_path))]
+    return shots
+
+
+def capture():
+    revision, project_path = configuration()
+    require(APK.exists() and sha(APK.read_bytes()) == APK_SHA, "Prepared qualified APK changed or is missing")
+    inputs = json.loads((OUT / "input-evidence.json").read_text(encoding="utf-8"))
+    require(inputs["frontend"]["document"]["sourceRevision"] == revision
+            and inputs["projectPath"] == project_path and inputs["nativeCommit"] == NATIVE_COMMIT,
+            "Capture configuration differs from verified preparation")
+    initial_release = frontend_release(revision)
+    devices = [line.split()[0] for line in command(["adb", "devices"]).splitlines()[1:]
+               if re.fullmatch(r"emulator-\d+\s+device", line.strip())]
+    require(len(devices) == 1, "Exactly one fresh emulator is required; physical devices are never selected")
+    serial = devices[0]
+
+    def adb(*args, binary=False, timeout=25):
+        return command(["adb", "-s", serial, *args], timeout=timeout, binary=binary)
+
+    require(adb("shell", "getprop", "ro.kernel.qemu") == "1"
+            and adb("shell", "getprop", "ro.build.version.sdk") == "36", "Expected temporary API-36 emulator")
+    require(not adb("shell", "pm", "list", "packages", PACKAGE),
+            "Use a fresh emulator; do not replace an existing app installation")
+    adb("shell", "wm", "size", f"{WIDTH}x{HEIGHT}")
+    adb("shell", "wm", "density", str(DENSITY))
+    adb("shell", "settings", "put", "system", "accelerometer_rotation", "0")
+    adb("shell", "settings", "put", "system", "user_rotation", "0")
+    adb("shell", "settings", "put", "system", "screen_off_timeout", "1800000")
+    adb("install", str(APK), timeout=90)
+    package_dump = adb("shell", "dumpsys", "package", PACKAGE)
+    require(re.search(r"\bversionCode=105592229\b", package_dump)
+            and re.search(r"\bversionName=3\.0\.3\b", package_dump), "Installed APK version identity mismatch")
+    environment = {
+        "serial": serial, "api": 36, "package": PACKAGE, "versionCode": 105592229, "versionName": "3.0.3",
+        "physicalPixels": [WIDTH, HEIGHT], "displayProfiles": {},
+        "buildFingerprint": adb("shell", "getprop", "ro.build.fingerprint"),
+        "webViewProvider": [line for line in adb("shell", "dumpsys", "webviewupdate").splitlines()
+                            if "Current WebView package" in line],
+        "nativeMarkerSource": "unchanged qualified MainActivity", "browserOrJavascriptInjection": False,
+        "systemBarsModified": False, "imagePixelsEdited": False,
+    }
+    shots = capture_shots(project_path, os.environ.get("BSM_CAPTURE_REVIEW_LOCALES", "true").lower() == "true")
+    evidence = {"inputs": inputs, "environment": environment, "startedAt": now(),
+                "screenshots": [], "visualApproval": "pending", "publication": "not_performed"}
+    save("capture-evidence.json", evidence)
+    active_profile = None
+    for name, kind, language, path, profile in shots:
+        print(f"Opening {name}: {ORIGIN + path}", flush=True)
+        record = {"name": name, "kind": kind, "language": language, "url": ORIGIN + path,
+                  "status": "pending", "profile": profile, "imagesVisuallyReviewed": False, "scrollActions": []}
+        last_png, last_xml = None, None
+        try:
+            if active_profile != profile:
+                density = DISPLAY_PROFILES[profile]["densityDpi"]
+                adb("shell", "wm", "density", str(density))
+                density_readback = adb("shell", "wm", "density")
+                size_readback = adb("shell", "wm", "size")
+                densities = re.findall(r"(?:Physical|Override) density:\s*(\d+)", density_readback)
+                sizes = re.findall(r"(?:Physical|Override) size:\s*(\d+)x(\d+)", size_readback)
+                require(densities and int(densities[-1]) == density and sizes
+                        and tuple(map(int, sizes[-1])) == (WIDTH, HEIGHT), "Emulator display profile readback mismatch")
+                environment["displayProfiles"][profile] = {
+                    **DISPLAY_PROFILES[profile], "physicalPixels": [WIDTH, HEIGHT],
+                    "nominalDisplayDp": [WIDTH * 160 / density, HEIGHT * 160 / density],
+                    "wmDensityReadback": density_readback, "wmSizeReadback": size_readback,
+                }
+                active_profile = profile
+            record["display"] = environment["displayProfiles"][profile]
+            adb("shell", "am", "start", "-W", "-S", "-n", PACKAGE + "/.MainActivity",
+                "-a", "android.intent.action.VIEW", "-d", ORIGIN + path, timeout=35)
+            started, previous, stable_frames, last_reason = time.monotonic(), None, 0, "waiting for content"
+            ready, proof, masks, comparison_digest, stability_verified = False, {}, [], None, False
+            while time.monotonic() - started < 75:
+                adb("shell", "uiautomator", "dump", "/sdcard/bsm-store-capture.xml", timeout=15)
+                last_xml = adb("exec-out", "cat", "/sdcard/bsm-store-capture.xml", binary=True)
+                nodes = nodes_from(last_xml)
+                views = [node for node in nodes if node["package"] == PACKAGE and visible(node)
+                         and node["class"] == "android.webkit.WebView"]
+                if views:
+                    x0, y0, x1, y1 = views[0]["bounds"]
+                    record["appViewportPixels"] = [x0, y0, x1, y1]
+                    record["appViewportDp"] = [(x1 - x0) * 160 / density, (y1 - y0) * 160 / density]
+                ready, last_reason, proof = readiness(nodes, kind, language, project_path)
+                last_png = adb("exec-out", "screencap", "-p", binary=True)
+                require(png_dimensions(last_png) == (WIDTH, HEIGHT), "Raw screenshot is not 1080x1920")
+                if kind == "browse" and not ready and proof.get("bottomControls") and time.monotonic() - started >= 12:
+                    gesture = browse_scroll_gesture(nodes, len(record["scrollActions"]))
+                    if gesture:
+                        prefix = name + "-before-scroll-" + str(len(record["scrollActions"]) + 1).zfill(2)
+                        (OUT / (prefix + ".png")).write_bytes(last_png)
+                        (OUT / (prefix + ".xml")).write_bytes(last_xml)
+                        gesture.update({"at": now(), "beforePng": prefix + ".png", "beforeXml": prefix + ".xml",
+                                        "beforePngSha256": sha(last_png)})
+                        adb("shell", "input", "swipe", *(str(value) for value in gesture["coordinates"]))
+                        record["scrollActions"].append(gesture)
+                        stable_frames, previous, comparison_digest, ready = 0, None, None, False
+                        print(f"  {name}: real swipe {len(record['scrollActions'])}/8: {gesture['reason']}", flush=True)
+                        time.sleep(2)
+                        continue
+                if ready and time.monotonic() - started >= 12:
+                    comparison_digest, masks = comparison_signature(last_png, nodes)
+                    stable_frames = stable_frames + 1 if previous == comparison_digest else 1
+                    previous = comparison_digest
+                    if stable_frames >= 2:
+                        stability_verified = True
+                        break
+                else:
+                    stable_frames, previous = 0, None
+                print(f"  {name}: {last_reason}; elapsed={int(time.monotonic() - started)}s", flush=True)
+                time.sleep(2)
+            else:
+                require(ready and comparison_digest is not None and time.monotonic() - started >= 12,
+                        "Timed out waiting for verified visible route and controls: " + last_reason)
+                # Motion outside the two narrow masks is never hidden or edited. Preserve
+                # only the latest UI-ready frame as an explicitly unstabilized review draft.
+            (OUT / (name + ".png")).write_bytes(last_png)
+            (OUT / (name + ".xml")).write_bytes(last_xml)
+            record.update({"status": "captured_draft", "capturedAt": now(), "png": name + ".png",
+                           "accessibility": name + ".xml", "bytes": len(last_png), "sha256": sha(last_png),
+                           "width": WIDTH, "height": HEIGHT, "stableFrames": stable_frames,
+                           "stabilityVerified": stability_verified,
+                           "stabilityFallback": None if stability_verified else "75-second budget: latest UI-ready raw frame; pixel stability unverified",
+                           "comparison": {"method": "exact decoded RGB/RGBA pixels outside identified logo/clock bounds",
+                                          "sha256": comparison_digest, "excludedRegions": masks,
+                                          "rawPngChanged": False},
+                           "fiveNativeTabsVisible": len(proof["bottomControls"]) == 5,
+                           "bottomControlEvidence": proof["bottomControls"], "routeLandmarks": proof["routeLandmarks"],
+                           "imageAcceptance": "root visual review required"})
+        except Exception as error:
+            record.update({"status": "failed", "error": str(error)})
+            if last_png:
+                (OUT / (name + ".failed.png")).write_bytes(last_png)
+            if last_xml:
+                (OUT / (name + ".failed.xml")).write_bytes(last_xml)
+            print(f"FAILED {name}: {error}", flush=True)
+        evidence["screenshots"].append(record)
+        save("capture-evidence.json", evidence)
+    final_release = frontend_release(revision)
+    require(final_release["document"] == initial_release["document"],
+            "Frontend release changed during capture; do not accept these screenshots")
+    evidence.update({"finishedAt": now(), "frontendAtFinish": final_release,
+                     "allRequestedFramesCaptured": all(shot["status"] == "captured_draft" for shot in evidence["screenshots"]),
+                     "allFramesStabilityVerified": all(shot.get("stabilityVerified") is True for shot in evidence["screenshots"])})
+    save("capture-evidence.json", evidence)
+    require(evidence["allRequestedFramesCaptured"], "Some native captures failed; review the preserved evidence")
+    print("Raw native screenshots captured. Visual approval and any Play upload remain separate.", flush=True)
+
+
+if __name__ == "__main__":
+    try:
+        require(len(sys.argv) == 2 and sys.argv[1] in ("prepare", "capture"), "Use prepare or capture")
+        prepare() if sys.argv[1] == "prepare" else capture()
+    except Exception as error:
+        save("capture-error.json", {"at": now(), "phase": sys.argv[1] if len(sys.argv) > 1 else "",
+                                    "error": str(error), "publication": "not_performed"})
+        print(f"Capture stopped: {error}", file=sys.stderr, flush=True)
+        sys.exit(1)

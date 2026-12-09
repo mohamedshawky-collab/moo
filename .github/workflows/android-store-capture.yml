@@ -1,0 +1,63 @@
+name: BSM MARKET genuine Android store capture
+
+on:
+  push:
+    branches: ['capture/market-play-20261209-8aebad885126']
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: bsm-market-native-store-capture-20261209
+  cancel-in-progress: false
+
+jobs:
+  capture:
+    if: github.repository == 'mohamedshawky-collab/moo' && github.ref == 'refs/heads/capture/market-play-20261209-8aebad885126'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      BSM_CAPTURE_FRONTEND_REVISION: '0e48476d32e0680217df353c74e27148907dc03c'
+      BSM_CAPTURE_PROJECT_PATH: '/project/BSM-2026-0001'
+      BSM_CAPTURE_REVIEW_LOCALES: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify immutable native source, qualified APK and deployed frontend
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/captureMarketStoreAndroid.py prepare
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
+      - name: Enable emulator acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Capture the installed app on a fresh Android 36 emulator
+        uses: reactivecircus/android-emulator-runner@v2.38.0
+        with:
+          api-level: 36
+          target: google_apis
+          arch: x86_64
+          avd-name: bsm-market-store-capture-20261209
+          force-avd-creation: true
+          disable-animations: true
+          script: python3 tools/captureMarketStoreAndroid.py capture
+      - name: Preserve raw screenshots and capture evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bsm-market-native-store-capture-105592229
+          path: capture-output/
+          retention-days: 7
+          if-no-files-found: warn
