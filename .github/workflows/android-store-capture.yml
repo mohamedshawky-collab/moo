@@ -23,18 +23,7 @@ jobs:
       matrix:
         shot:
           - en-browse
-          - en-project
           - en-bsm-client
-          - ar-home
-          - ar-bsm-client
-          - fr-home
-          - fr-bsm-client
-          - tablet-600dp-en-home
-          - tablet-600dp-en-browse
-          - tablet-600dp-en-project
-          - tablet-800dp-en-home
-          - tablet-800dp-en-browse
-          - tablet-800dp-en-project
     env:
       BSM_CAPTURE_FRONTEND_REVISION: '0e48476d32e0680217df353c74e27148907dc03c'
       BSM_CAPTURE_PROJECT_PATH: '/project/BSM-2026-0001'
@@ -68,6 +57,7 @@ jobs:
           api-level: 36
           target: google_apis
           arch: x86_64
+          profile: pixel_2
           avd-name: bsm-market-${{ matrix.shot }}
           force-avd-creation: true
           disable-animations: true

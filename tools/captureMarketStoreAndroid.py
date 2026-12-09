@@ -42,8 +42,8 @@ DEPLOYMENT_RECEIPT = {
     "publishedAt": "2026-12-09T06:45:20.026713Z",
     "providerLastDeployedAt": "2026-12-09T06:45:47.845000",
     "previewStatus": "ready",
-    "rootBeforeObservationAt": "2026-12-09T07:47:34Z",
-    "newerUndeployedEvidenceCheckpoint": "6b18fce7fb739c0c8b26fc44",
+    "rootBeforeObservationAt": "2026-12-09T08:06:05Z",
+    "newerUndeployedEvidenceCheckpoint": "6b190c9d629f763cd11ee9b6",
 }
 WIDTH, HEIGHT, DENSITY = 1080, 1920, 440
 DISPLAY_PROFILES = {
@@ -596,7 +596,11 @@ def capture():
             and adb("shell", "getprop", "ro.build.version.sdk") == "36", "Expected temporary API-36 emulator")
     require(not adb("shell", "pm", "list", "packages", PACKAGE),
             "Use a fresh emulator; do not replace an existing app installation")
-    adb("shell", "wm", "size", f"{WIDTH}x{HEIGHT}")
+    physical_size_readback = adb("shell", "wm", "size")
+    physical_sizes = re.findall(r"Physical size:\s*(\d+)x(\d+)", physical_size_readback)
+    require(physical_sizes and tuple(map(int, physical_sizes[-1])) == (WIDTH, HEIGHT)
+            and "Override size:" not in physical_size_readback,
+            "Expected physical 1080x1920 AVD without a display-size override")
     adb("shell", "wm", "density", str(DENSITY))
     adb("shell", "settings", "put", "system", "accelerometer_rotation", "0")
     adb("shell", "settings", "put", "system", "user_rotation", "0")
@@ -607,7 +611,8 @@ def capture():
             and re.search(r"\bversionName=3\.0\.3\b", package_dump), "Installed APK version identity mismatch")
     environment = {
         "serial": serial, "api": 36, "package": PACKAGE, "versionCode": 105592229, "versionName": "3.0.3",
-        "physicalPixels": [WIDTH, HEIGHT], "displayProfiles": {},
+        "physicalPixels": [WIDTH, HEIGHT], "physicalSizeReadback": physical_size_readback,
+        "displaySizeOverrideApplied": False, "avdProfile": "pixel_2", "displayProfiles": {},
         "buildFingerprint": adb("shell", "getprop", "ro.build.fingerprint"),
         "webViewProvider": [line for line in adb("shell", "dumpsys", "webviewupdate").splitlines()
                             if "Current WebView package" in line],
@@ -655,6 +660,7 @@ def capture():
                 "-a", "android.intent.action.VIEW", "-d", ORIGIN + path, timeout=35)[-2000:]
             started, previous, stable_frames, last_reason = time.monotonic(), None, 0, "waiting for content"
             ready, proof, masks, comparison_digest, stability_verified = False, {}, [], None, False
+            last_ready_sample = None
             # Preserve real pixels even if accessibility setup cannot complete.
             last_png = adb("exec-out", "screencap", "-p", binary=True)
             require(png_dimensions(last_png) == (WIDTH, HEIGHT), "Raw screenshot is not 1080x1920")
@@ -736,6 +742,10 @@ def capture():
                     comparison_digest, masks = comparison_signature(last_png, nodes)
                     stable_frames = stable_frames + 1 if previous == comparison_digest else 1
                     previous = comparison_digest
+                    # Retain this complete XML/PNG pair separately from later diagnostics.
+                    last_ready_sample = {"png": last_png, "xml": last_xml, "proof": proof,
+                        "digest": comparison_digest, "masks": masks, "stableFrames": stable_frames,
+                        "capturedAt": now()}
                     if stable_frames >= 2:
                         stability_verified = True
                         break
@@ -744,17 +754,19 @@ def capture():
                 print(f"  {name}: {last_reason}; elapsed={int(time.monotonic() - started)}s", flush=True)
                 time.sleep(2)
             if not stability_verified:
-                require(ready and comparison_digest is not None and time.monotonic() - started >= 12,
+                require(last_ready_sample is not None,
                         "Timed out waiting for verified visible route and controls: " + last_reason)
-                # Motion outside the two narrow masks is never hidden or edited. Preserve
-                # only the latest UI-ready frame as an explicitly unstabilized review draft.
+                # Recover only the complete ready pair, never a newer unproven diagnostic.
+                last_png, last_xml = last_ready_sample["png"], last_ready_sample["xml"]
+                proof, comparison_digest = last_ready_sample["proof"], last_ready_sample["digest"]
+                masks, stable_frames = last_ready_sample["masks"], last_ready_sample["stableFrames"]
             (OUT / (name + ".png")).write_bytes(last_png)
             (OUT / (name + ".xml")).write_bytes(last_xml)
-            record.update({"status": "captured_draft", "capturedAt": now(), "png": name + ".png",
+            record.update({"status": "captured_draft", "capturedAt": last_ready_sample["capturedAt"], "png": name + ".png",
                            "accessibility": name + ".xml", "bytes": len(last_png), "sha256": sha(last_png),
                            "width": WIDTH, "height": HEIGHT, "stableFrames": stable_frames,
                            "stabilityVerified": stability_verified,
-                           "stabilityFallback": None if stability_verified else "75-second budget: latest UI-ready raw frame; pixel stability unverified",
+                           "stabilityFallback": None if stability_verified else "75-second budget: retained complete UI-ready PNG/XML pair; pixel stability unverified",
                            "comparison": {"method": "exact decoded RGB/RGBA pixels outside identified logo/clock bounds",
                                           "sha256": comparison_digest, "excludedRegions": masks,
                                           "rawPngChanged": False},
