@@ -2,8 +2,8 @@ plugins {
     id 'com.android.application'
 }
 
-def marketVersionCode = providers.environmentVariable('BSM_MARKET_VERSION_CODE').orElse('30000000').get().toInteger()
-def marketVersionName = providers.environmentVariable('BSM_MARKET_VERSION_NAME').orElse('3.0.0').get()
+def marketVersionCode = providers.environmentVariable('BSM_MARKET_VERSION_CODE').orElse('105592229').get().toInteger()
+def marketVersionName = providers.environmentVariable('BSM_MARKET_VERSION_NAME').orElse('3.0.3').get()
 def marketKeystore = providers.environmentVariable('BSM_MARKET_KEYSTORE_FILE').orNull
 
 android {

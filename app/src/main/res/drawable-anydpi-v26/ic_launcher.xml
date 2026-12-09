@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="#0B0B0B" />
+    <foreground>
+        <!-- 21/108 inset per edge: the original square occupies the 66dp safe zone. -->
+        <inset
+            android:insetLeft="19.444444%"
+            android:insetTop="19.444444%"
+            android:insetRight="19.444444%"
+            android:insetBottom="19.444444%">
+            <bitmap
+                android:src="@drawable/bsm_market_logo_original"
+                android:gravity="fill"
+                android:filter="true" />
+        </inset>
+    </foreground>
+</adaptive-icon>

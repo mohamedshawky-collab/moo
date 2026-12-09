@@ -34,6 +34,28 @@ import android.widget.TextView;
 
 public class MainActivity extends ComponentActivity {
     private static final String HOME_URL = "https://bsm-properties.com/";
+    // Presentation marker only: no Java methods or privileged bridge are exposed.
+    private static final String NATIVE_MARKER_SCRIPT = """
+            (() => {
+                if (window.top !== window) return false;
+                try {
+                    const url = new URL(window.location.href);
+                    if (url.username || url.password ||
+                            (url.origin !== "https://bsm-properties.com" &&
+                             url.origin !== "https://www.bsm-properties.com")) return false;
+                    if (!window.base44App && !window.base44NativeBridge) {
+                        Object.defineProperty(window, "base44App", {
+                            value: true, writable: false, configurable: false
+                        });
+                    }
+                    if (!window.base44App && !window.base44NativeBridge) return false;
+                    window.dispatchEvent(new Event("base44:native-ready"));
+                    return true;
+                } catch (ignored) {
+                    return false;
+                }
+            })()
+            """;
     private WebView webView;
     private ProgressBar progressBar;
     private LinearLayout connectionMessage;
@@ -210,9 +232,15 @@ public class MainActivity extends ComponentActivity {
             }
 
             @Override
+            public void onPageCommitVisible(WebView view, String url) {
+                markNativeDocument(view, url);
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
                 progressBar.setVisibility(View.GONE);
                 webBack.setEnabled(view.canGoBack());
+                markNativeDocument(view, url);
             }
 
             @Override
@@ -220,6 +248,14 @@ public class MainActivity extends ComponentActivity {
                 webBack.setEnabled(view.canGoBack());
             }
         });
+    }
+
+    static void markNativeDocument(WebView view, String callbackUrl) {
+        String callbackOrigin = MarketDownloadPolicy.origin(callbackUrl);
+        if (callbackOrigin == null
+                || !callbackOrigin.equals(MarketDownloadPolicy.origin(view.getUrl()))) return;
+        // The script rechecks the executing document to reject a navigation race.
+        view.evaluateJavascript(NATIVE_MARKER_SCRIPT, null);
     }
 
     private void showConnectionMessage() {
