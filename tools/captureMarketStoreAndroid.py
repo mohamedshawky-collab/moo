@@ -30,6 +30,21 @@ APK_SHA = "8e680c64acf6491aec1a101a877d889d27d97a4b8c59cc42c9bb9a6d06875359"
 APK_BYTES = 2809773
 PACKAGE = "branded.m8c95ddccb53d4a7aa246efe1a4c9dd2b.bsmproperties"
 ORIGIN = "https://bsm-properties.com"
+PUBLIC_RELEASE_RECEIPT = {
+    "schema": "bsm.market.ui-public.v1",
+    "releaseId": "MARKET-CARD-ACCOUNT-MENU-20261209-8aebad885126",
+    "sourceRevision": "0e48476d32e0680217df353c74e27148907dc03c",
+    "sourceDigest": "ba78b15aac15ea0ea7acd1118450d97b8271cb2f0cd6a32ca3020ed8ac6de3c8",
+}
+DEPLOYMENT_RECEIPT = {
+    "checkpointId": "6b18f73ff10ffc43695b40d6",
+    "deploymentGit": "bffd9e33021e3e71b8417bc3f9625d67bceda0fa",
+    "publishedAt": "2026-12-09T06:45:20.026713Z",
+    "providerLastDeployedAt": "2026-12-09T06:45:47.845000",
+    "previewStatus": "ready",
+    "rootBeforeObservationAt": "2026-12-09T07:04:51Z",
+    "newerUndeployedEvidenceCheckpoint": "6b18fce7fb739c0c8b26fc44",
+}
 WIDTH, HEIGHT, DENSITY = 1080, 1920, 440
 DISPLAY_PROFILES = {
     "phone": {"densityDpi": 440, "listingGroup": "phone"},
@@ -141,17 +156,24 @@ def configuration():
     return revision, project_path
 
 
-def frontend_release(expected):
-    url = ORIGIN + "/.well-known/bsm-market-ui-release.json?native-capture=" + str(time.time_ns())
-    data, final_url = public_download(url, lambda host: host in ("bsm-properties.com", "www.bsm-properties.com"), 100_000)
-    release = json.loads(data)
-    require(release.get("schema") == "bsm.market.ui-public.v1"
-            and release.get("sourceRevision") == expected,
-            "Live frontend does not match the required new reviewed revision; no capture is accepted")
-    require(bool(release.get("releaseId")) and re.fullmatch(r"[a-f0-9]{64}", release.get("sourceDigest", "")),
-            "Live frontend release marker is incomplete")
-    return {"document": release, "responseSha256": sha(data), "readAt": now(),
-            "url": final_url.split("?", 1)[0]}
+def frontend_release_receipt(expected):
+    # Root read this exact public document through authorized connected Chrome and
+    # matched the official deployment receipt. This function is NOT a live fetch.
+    # Automated canonical HTTP was rejected upstream (run 48248160937); no bypass,
+    # alternate host or fabricated live-verification claim is used for raw drafts.
+    require(PUBLIC_RELEASE_RECEIPT["sourceRevision"] == expected,
+            "Configured frontend revision differs from the pinned root-browser receipt")
+    data = json.dumps(PUBLIC_RELEASE_RECEIPT, sort_keys=True, separators=(",", ":")).encode()
+    return {"document": dict(PUBLIC_RELEASE_RECEIPT), "receiptDocumentSha256": sha(data),
+            "provenance": "root_authorized_connected_chrome_public_release_receipt",
+            "officialDeploymentReceipt": dict(DEPLOYMENT_RECEIPT), "automaticLiveFetchPerformed": False,
+            "url": ORIGIN + "/.well-known/bsm-market-ui-release.json"}
+
+
+def external_release_acceptance():
+    return {"mode": "external_root_browser_and_official_provider_verification",
+            "beforeCapture": "PENDING", "afterCapture": "PENDING", "acceptance": "PENDING",
+            "requirement": "Root must attach actual before/after canonical browser JSON and official deployment identity matching the pinned receipt, then approve raw images; runner receipt equality is not live verification."}
 
 
 def prepare():
@@ -193,16 +215,17 @@ def prepare():
         apk = bundle.read(APK_ENTRY)
     require(len(apk) == APK_BYTES and sha(apk) == APK_SHA, "Qualified APK bytes/digest mismatch")
     APK.write_bytes(apk)
-    live = frontend_release(revision)
+    receipt = frontend_release_receipt(revision)
     save("input-evidence.json", {
         "repository": REPOSITORY, "captureCommit": command(["git", "rev-parse", "HEAD"]),
         "nativeCommit": NATIVE_COMMIT, "releaseBranchUnchanged": True, "captureOnlyFiles": sorted(changed),
         "qualifiedRunId": RUN_ID, "qualifiedArtifactId": ARTIFACT_ID,
         "zipBytes": ZIP_BYTES, "zipSha256": ZIP_SHA, "apkBytes": APK_BYTES, "apkSha256": APK_SHA,
-        "apkVariant": "qualified-debug", "projectPath": project_path, "frontend": live,
+        "apkVariant": "qualified-debug", "projectPath": project_path, "frontend": receipt,
+        "externalLiveIdentityVerification": external_release_acceptance(),
         "preparedAt": now(), "publication": "not_performed",
     })
-    print("Verified isolated capture source, qualified APK and required live frontend.", flush=True)
+    print("Verified isolated capture source, qualified APK and pinned external receipt. Live before/after identity acceptance remains PENDING.", flush=True)
 
 
 def normalize(value):
@@ -466,10 +489,9 @@ def capture():
     revision, project_path = configuration()
     require(APK.exists() and sha(APK.read_bytes()) == APK_SHA, "Prepared qualified APK changed or is missing")
     inputs = json.loads((OUT / "input-evidence.json").read_text(encoding="utf-8"))
-    require(inputs["frontend"]["document"]["sourceRevision"] == revision
+    require(inputs["frontend"]["document"] == frontend_release_receipt(revision)["document"]
             and inputs["projectPath"] == project_path and inputs["nativeCommit"] == NATIVE_COMMIT,
             "Capture configuration differs from verified preparation")
-    initial_release = frontend_release(revision)
     devices = [line.split()[0] for line in command(["adb", "devices"]).splitlines()[1:]
                if re.fullmatch(r"emulator-\d+\s+device", line.strip())]
     require(len(devices) == 1, "Exactly one fresh emulator is required; physical devices are never selected")
@@ -502,6 +524,7 @@ def capture():
     }
     shots = capture_shots(project_path, os.environ.get("BSM_CAPTURE_REVIEW_LOCALES", "true").lower() == "true")
     evidence = {"inputs": inputs, "environment": environment, "startedAt": now(),
+                "externalLiveIdentityVerification": external_release_acceptance(),
                 "screenshots": [], "visualApproval": "pending", "publication": "not_performed"}
     save("capture-evidence.json", evidence)
     active_profile = None
@@ -596,15 +619,12 @@ def capture():
             print(f"FAILED {name}: {error}", flush=True)
         evidence["screenshots"].append(record)
         save("capture-evidence.json", evidence)
-    final_release = frontend_release(revision)
-    require(final_release["document"] == initial_release["document"],
-            "Frontend release changed during capture; do not accept these screenshots")
-    evidence.update({"finishedAt": now(), "frontendAtFinish": final_release,
+    evidence.update({"finishedAt": now(),
                      "allRequestedFramesCaptured": all(shot["status"] == "captured_draft" for shot in evidence["screenshots"]),
                      "allFramesStabilityVerified": all(shot.get("stabilityVerified") is True for shot in evidence["screenshots"])})
     save("capture-evidence.json", evidence)
     require(evidence["allRequestedFramesCaptured"], "Some native captures failed; review the preserved evidence")
-    print("Raw native screenshots captured. Visual approval and any Play upload remain separate.", flush=True)
+    print("Raw native screenshot drafts captured. External before/after live identity acceptance and visual approval remain PENDING; no Play upload occurred.", flush=True)
 
 
 if __name__ == "__main__":
