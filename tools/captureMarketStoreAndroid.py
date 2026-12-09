@@ -528,11 +528,12 @@ def capture():
                 "screenshots": [], "visualApproval": "pending", "publication": "not_performed"}
     save("capture-evidence.json", evidence)
     active_profile = None
-    for name, kind, language, path, profile in shots:
+    for shot_index, (name, kind, language, path, profile) in enumerate(shots):
         print(f"Opening {name}: {ORIGIN + path}", flush=True)
         record = {"name": name, "kind": kind, "language": language, "url": ORIGIN + path,
                   "status": "pending", "profile": profile, "imagesVisuallyReviewed": False, "scrollActions": []}
         last_png, last_xml = None, None
+        emulator_unavailable = False
         try:
             if active_profile != profile:
                 density = DISPLAY_PROFILES[profile]["densityDpi"]
@@ -554,9 +555,26 @@ def capture():
                 "-a", "android.intent.action.VIEW", "-d", ORIGIN + path, timeout=35)
             started, previous, stable_frames, last_reason = time.monotonic(), None, 0, "waiting for content"
             ready, proof, masks, comparison_digest, stability_verified = False, {}, [], None, False
+            # Preserve real pixels even if accessibility setup cannot complete.
+            last_png = adb("exec-out", "screencap", "-p", binary=True)
+            require(png_dimensions(last_png) == (WIDTH, HEIGHT), "Raw screenshot is not 1080x1920")
+            (OUT / (name + ".opening.png")).write_bytes(last_png)
+            record["diagnosticOpeningPng"] = name + ".opening.png"
+            time.sleep(12)  # Let the cold WebView settle before its first accessibility query.
+            dump_attempt = 0
             while time.monotonic() - started < 75:
-                adb("shell", "uiautomator", "dump", "/sdcard/bsm-store-capture.xml", timeout=15)
-                last_xml = adb("exec-out", "cat", "/sdcard/bsm-store-capture.xml", binary=True)
+                # Keep a failure PNG before the potentially blocking UIAutomator call;
+                # refresh it after XML below so an accepted frame still follows its proof.
+                last_png = adb("exec-out", "screencap", "-p", binary=True)
+                require(png_dimensions(last_png) == (WIDTH, HEIGHT), "Raw screenshot is not 1080x1920")
+                dump_attempt += 1
+                dump_path = f"/sdcard/bsm-store-capture-{name}-{dump_attempt:02d}.xml"
+                last_xml = None
+                dump_budget = min(30, max(1, 75 - (time.monotonic() - started)))
+                adb("shell", "uiautomator", "dump", dump_path, timeout=dump_budget)
+                # A failed idle wait may return without writing: a unique path prevents
+                # stale XML from a preceding frame/route satisfying current readiness.
+                last_xml = adb("exec-out", "cat", dump_path, binary=True)
                 nodes = nodes_from(last_xml)
                 views = [node for node in nodes if node["package"] == PACKAGE and visible(node)
                          and node["class"] == "android.webkit.WebView"]
@@ -612,15 +630,41 @@ def capture():
                            "imageAcceptance": "root visual review required"})
         except Exception as error:
             record.update({"status": "failed", "error": str(error)})
+            if isinstance(error, (subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+                record["commandReturnCode"] = getattr(error, "returncode", None)
+                for key in ("stdout", "stderr"):
+                    value = getattr(error, key, None)
+                    if value:
+                        record["command" + key.title()] = (value.decode("utf-8", errors="replace") if isinstance(value, bytes) else str(value))[-2000:]
             if last_png:
                 (OUT / (name + ".failed.png")).write_bytes(last_png)
             if last_xml:
                 (OUT / (name + ".failed.xml")).write_bytes(last_xml)
+            try:
+                record["emulatorStateAtFailure"] = adb("get-state", timeout=5)
+            except Exception as state_error:
+                record["emulatorStateAtFailure"] = "unavailable"
+                record["emulatorStateError"] = str(state_error)
+            emulator_unavailable = record["emulatorStateAtFailure"] != "device"
+            if not emulator_unavailable:
+                try:
+                    crash_log = adb("logcat", "-b", "crash", "-d", "-t", "60", timeout=8)
+                    if crash_log:
+                        (OUT / (name + ".crash-log.txt")).write_text(crash_log[-16000:] + "\n", encoding="utf-8")
+                        record["crashBufferDiagnostic"] = name + ".crash-log.txt"
+                except Exception as diagnostic_error:
+                    record["crashBufferDiagnosticError"] = str(diagnostic_error)
             print(f"FAILED {name}: {error}", flush=True)
         evidence["screenshots"].append(record)
         save("capture-evidence.json", evidence)
+        if emulator_unavailable:
+            evidence["unattemptedScreenshots"] = [shot[0] for shot in shots[shot_index + 1:]]
+            evidence["captureStoppedReason"] = "emulator unavailable; remaining routes not attempted"
+            save("capture-evidence.json", evidence)
+            break
     evidence.update({"finishedAt": now(),
-                     "allRequestedFramesCaptured": all(shot["status"] == "captured_draft" for shot in evidence["screenshots"]),
+                     "allRequestedFramesCaptured": len(evidence["screenshots"]) == len(shots)
+                         and all(shot["status"] == "captured_draft" for shot in evidence["screenshots"]),
                      "allFramesStabilityVerified": all(shot.get("stabilityVerified") is True for shot in evidence["screenshots"])})
     save("capture-evidence.json", evidence)
     require(evidence["allRequestedFramesCaptured"], "Some native captures failed; review the preserved evidence")
