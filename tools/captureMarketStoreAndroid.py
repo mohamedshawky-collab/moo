@@ -5,9 +5,11 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import struct
 import subprocess
 import sys
+import threading
 import time
 import unicodedata
 import urllib.error
@@ -437,6 +439,143 @@ def decoded_pixels(data):
     return channels, rows
 
 
+def capture_png_file(adb, name, record):
+    """Capture raw PNG bytes through a unique guest file, with bounded liveness probes."""
+    nonce = os.urandom(16).hex()
+    remote = "/sdcard/bsm-store-pixels-" + nonce + ".png"
+    local = OUT / (name + ".transport-" + nonce + ".png")
+    sample = {"method": "shell_screencap_then_adb_pull", "at": now(),
+              "remotePath": remote, "rawPng": local.name, "stages": [], "status": "pending"}
+    record.setdefault("pixelCaptureTransport", []).append(sample)
+    sample_started = time.monotonic()
+
+    def stage(label, *args, timeout, marker=None):
+        item = {"stage": label, "at": now(), "timeoutSeconds": timeout}
+        sample["stages"].append(item)
+        started = time.monotonic()
+        try:
+            result = adb(*args, timeout=timeout)
+            require(marker is None or result == marker, "Unexpected guest liveness marker: " + label)
+            item["status"] = "passed"
+            return result
+        except Exception as error:
+            item.update({"status": "failed", "errorType": type(error).__name__, "error": str(error)})
+            raise
+        finally:
+            item["elapsedSeconds"] = round(time.monotonic() - started, 3)
+
+    before_ok, original_error = False, None
+    try:
+        stage("guest_echo_before", "shell", "echo", "BSM_CAPTURE_BEFORE", timeout=5, marker="BSM_CAPTURE_BEFORE")
+        before_ok = True
+        stage("guest_screencap_file", "shell", "screencap", "-p", remote, timeout=25)
+        stage("adb_pull", "pull", remote, str(local), timeout=10)
+        data = local.read_bytes()
+        validation_started = time.monotonic()
+        decoded_pixels(data)  # Full CRC/decompression/filter validation; the pulled bytes remain untouched.
+        sample.update({"status": "captured", "bytes": len(data), "sha256": sha(data),
+                       "fullPngDecodeVerified": True,
+                       "validationElapsedSeconds": round(time.monotonic() - validation_started, 3)})
+        return data
+    except BaseException as error:
+        original_error = error
+        sample.update({"status": "failed", "errorType": type(error).__name__, "error": str(error)})
+        raise
+    finally:
+        try:
+            if before_ok:
+                try:
+                    stage("guest_echo_after", "shell", "echo", "BSM_CAPTURE_AFTER", timeout=5, marker="BSM_CAPTURE_AFTER")
+                except Exception as error:
+                    sample["status"] = "failed"
+                    record["guestLivenessFailed"] = True
+                    if original_error is None:
+                        raise
+            else:
+                record["guestLivenessFailed"] = True
+                sample["subsequentGuestCallsSkipped"] = True
+        finally:
+            sample["elapsedSeconds"] = round(time.monotonic() - sample_started, 3)
+
+
+class BoundedCrashLog:
+    """Read only the crash buffer before launch; stop at 90 seconds or 256 KiB."""
+    def __init__(self, serial, path):
+        self.path = path
+        self.stop_event = threading.Event()
+        self.process = None
+        self.thread = None
+        self.report = {"file": path.name, "buffer": "crash", "startedAt": now(),
+                       "maxSeconds": 90, "maxBytes": 256 * 1024, "status": "starting"}
+        self.started = time.monotonic()
+        try:
+            self.process = subprocess.Popen(
+                ["adb", "-s", serial, "logcat", "-b", "crash", "-v", "threadtime", "-T", "1"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            self.thread = threading.Thread(target=self._collect, daemon=True)
+            self.thread.start()
+        except Exception as error:
+            self.report.update({"status": "unavailable", "errorType": type(error).__name__})
+            self._stop_child()
+
+    def _stop_child(self):
+        if self.process is None:
+            return
+        try:
+            if self.process.poll() is None:
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait(timeout=2)
+            self.report["childReturnCode"] = self.process.poll()
+        except Exception as error:
+            self.report["cleanupErrorType"] = type(error).__name__
+        finally:
+            self.report["childStopped"] = self.process.poll() is not None
+
+    def _collect(self):
+        total, reason = 0, "capture_finished"
+        try:
+            with self.path.open("wb") as output:
+                while not self.stop_event.is_set():
+                    remaining = self.report["maxSeconds"] - (time.monotonic() - self.started)
+                    if remaining <= 0:
+                        reason = "time_limit"
+                        break
+                    readable, _, _ = select.select([self.process.stdout], [], [], min(0.25, remaining))
+                    if not readable:
+                        continue
+                    chunk = os.read(self.process.stdout.fileno(), min(8192, self.report["maxBytes"] - total))
+                    if not chunk:
+                        reason = "stream_ended"
+                        break
+                    output.write(chunk)
+                    total += len(chunk)
+                    if total >= self.report["maxBytes"]:
+                        reason = "byte_limit"
+                        break
+            self.report["status"] = "collected"
+        except Exception as error:
+            self.report.update({"status": "unavailable", "errorType": type(error).__name__})
+        finally:
+            self._stop_child()
+            if self.process.stdout:
+                self.process.stdout.close()
+            self.report.update({"bytes": total, "stopReason": reason,
+                                "elapsedSeconds": round(time.monotonic() - self.started, 3)})
+
+    def stop(self):
+        self.stop_event.set()
+        if self.thread:
+            self.thread.join(timeout=5)
+            if self.thread.is_alive():
+                self._stop_child()
+                self.thread.join(timeout=1)
+            self.report["readerStopped"] = not self.thread.is_alive()
+
+
 def comparison_masks(nodes):
     # Only the source's small animated header logo link and the observed SystemUI clock.
     # Ambiguous/missing bounds mean no exclusion, never an expanded header/body mask.
@@ -635,6 +774,7 @@ def capture():
                   "scrollActions": [], "sampleFailures": []}
         last_png, last_xml = None, None
         emulator_unavailable = False
+        crash_log = None
         try:
             if active_profile != profile:
                 density = DISPLAY_PROFILES[profile]["densityDpi"]
@@ -656,13 +796,15 @@ def capture():
             # URL in its existing WebView. Force-stop only the initial fresh launch.
             launch_flags = ["-S"] if shot_index == 0 else []
             record["launchStrategy"] = "initial_force_stop" if shot_index == 0 else "requested_singleTop_reuse"
+            crash_log = BoundedCrashLog(serial, OUT / (name + ".startup-crash-log.txt"))
+            record["startupCrashBufferDiagnostic"] = crash_log.report
             record["launchOutput"] = adb("shell", "am", "start", "-W", *launch_flags, "-n", PACKAGE + "/.MainActivity",
                 "-a", "android.intent.action.VIEW", "-d", ORIGIN + path, timeout=35)[-2000:]
             started, previous, stable_frames, last_reason = time.monotonic(), None, 0, "waiting for content"
             ready, proof, masks, comparison_digest, stability_verified = False, {}, [], None, False
             last_ready_sample = None
             # Preserve real pixels even if accessibility setup cannot complete.
-            last_png = adb("exec-out", "screencap", "-p", binary=True)
+            last_png = capture_png_file(adb, name, record)
             require(png_dimensions(last_png) == (WIDTH, HEIGHT), "Raw screenshot is not 1080x1920")
             (OUT / (name + ".opening.png")).write_bytes(last_png)
             record["diagnosticOpeningPng"] = name + ".opening.png"
@@ -675,7 +817,7 @@ def capture():
                     break  # Do not start a query with less than connect+idle+dump allowance.
                 # Keep a failure PNG before the potentially blocking UIAutomator call;
                 # refresh it after XML below so an accepted frame still follows its proof.
-                last_png = adb("exec-out", "screencap", "-p", binary=True)
+                last_png = capture_png_file(adb, name, record)
                 require(png_dimensions(last_png) == (WIDTH, HEIGHT), "Raw screenshot is not 1080x1920")
                 remaining = 75 - (time.monotonic() - started)
                 if remaining < 20:
@@ -722,7 +864,7 @@ def capture():
                     record["appViewportPixels"] = [x0, y0, x1, y1]
                     record["appViewportDp"] = [(x1 - x0) * 160 / density, (y1 - y0) * 160 / density]
                 ready, last_reason, proof = readiness(nodes, kind, language, project_path)
-                last_png = adb("exec-out", "screencap", "-p", binary=True)
+                last_png = capture_png_file(adb, name, record)
                 require(png_dimensions(last_png) == (WIDTH, HEIGHT), "Raw screenshot is not 1080x1920")
                 if kind == "browse" and not ready and proof.get("bottomControls") and time.monotonic() - started >= 12:
                     gesture = browse_scroll_gesture(nodes, len(record["scrollActions"]))
@@ -794,15 +936,10 @@ def capture():
             record["hostAtFailure"] = host_memory_process_snapshot(host_before)
             if emulator_unavailable:
                 record["emulatorExitKernelDiagnostic"] = emulator_exit_kernel_diagnostic(diagnostic_since)
-            if not emulator_unavailable:
-                try:
-                    crash_log = adb("logcat", "-b", "crash", "-d", "-t", "60", timeout=8)
-                    if crash_log:
-                        (OUT / (name + ".crash-log.txt")).write_text(crash_log[-16000:] + "\n", encoding="utf-8")
-                        record["crashBufferDiagnostic"] = name + ".crash-log.txt"
-                except Exception as diagnostic_error:
-                    record["crashBufferDiagnosticError"] = str(diagnostic_error)
             print(f"FAILED {name}: {error}", flush=True)
+        finally:
+            if crash_log:
+                crash_log.stop()
         evidence["screenshots"].append(record)
         save("capture-evidence.json", evidence)
         if emulator_unavailable:
