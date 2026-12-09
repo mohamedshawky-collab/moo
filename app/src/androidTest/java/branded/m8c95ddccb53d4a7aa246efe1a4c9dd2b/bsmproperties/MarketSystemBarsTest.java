@@ -4,7 +4,6 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Insets;
-import android.graphics.Rect;
 import android.os.Build;
 import android.view.View;
 import android.view.ViewGroup;
@@ -38,7 +37,9 @@ public class MarketSystemBarsTest {
                     insets = new WindowInsets.Builder().setInsets(WindowInsets.Type.systemBars(),
                             Insets.of(0, top, 0, bottom)).build();
                 } else {
-                    insets = new WindowInsets(new Rect(0, top, 0, bottom));
+                    WindowInsets current = root.getRootWindowInsets();
+                    assertNotNull("The resumed activity must expose its system window insets", current);
+                    insets = current.replaceSystemWindowInsets(0, top, 0, bottom);
                 }
                 root.dispatchApplyWindowInsets(insets);
                 root.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
