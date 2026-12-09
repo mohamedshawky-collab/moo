@@ -84,6 +84,9 @@ public class MainActivity extends ComponentActivity {
         getWindow().setNavigationBarColor(Color.rgb(11, 23, 43));
 
         FrameLayout root = new FrameLayout(this);
+        // Android 15+ draws transparent system bars over these padded edges.
+        // Paint the insets as well as the legacy bar color so light icons stay visible.
+        root.setBackgroundColor(Color.rgb(11, 23, 43));
         webView = new WebView(this);
         progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progressBar.setMax(100);
