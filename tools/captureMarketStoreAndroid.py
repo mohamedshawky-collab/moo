@@ -42,7 +42,7 @@ DEPLOYMENT_RECEIPT = {
     "publishedAt": "2026-12-09T06:45:20.026713Z",
     "providerLastDeployedAt": "2026-12-09T06:45:47.845000",
     "previewStatus": "ready",
-    "rootBeforeObservationAt": "2026-12-09T07:04:51Z",
+    "rootBeforeObservationAt": "2026-12-09T07:47:34Z",
     "newerUndeployedEvidenceCheckpoint": "6b18fce7fb739c0c8b26fc44",
 }
 WIDTH, HEIGHT, DENSITY = 1080, 1920, 440
@@ -51,6 +51,11 @@ DISPLAY_PROFILES = {
     "tablet-600dp": {"densityDpi": 288, "listingGroup": "seven_inch_tablet"},
     "tablet-800dp": {"densityDpi": 216, "listingGroup": "ten_inch_tablet"},
 }
+REMAINING_CAPTURE_SHOTS = (
+    "en-browse", "en-project", "en-bsm-client", "ar-home", "ar-bsm-client", "fr-home", "fr-bsm-client",
+    "tablet-600dp-en-home", "tablet-600dp-en-browse", "tablet-600dp-en-project",
+    "tablet-800dp-en-home", "tablet-800dp-en-browse", "tablet-800dp-en-project",
+)
 OUT, WORK = Path("capture-output"), Path("capture-work")
 APK = WORK / "app-debug-qualified-6e1190d5.apk"
 PUBLIC_REF = re.compile(r"\bBSM\s*[-–—]\s*\d{4}\s*[-–—]\s*\d{3,}\b", re.I)
@@ -178,6 +183,7 @@ def external_release_acceptance():
 
 def prepare():
     revision, project_path = configuration()
+    selected = select_capture_shots(capture_shots(project_path, os.environ.get("BSM_CAPTURE_REVIEW_LOCALES", "true").lower() == "true"))[0]
     command(["git", "merge-base", "--is-ancestor", NATIVE_COMMIT, "HEAD"])
     changed = set(command(["git", "diff", "--name-only", NATIVE_COMMIT, "HEAD"]).splitlines())
     require(changed == CAPTURE_FILES, "Capture branch differs from qualified native source outside the two capture files")
@@ -222,6 +228,8 @@ def prepare():
         "qualifiedRunId": RUN_ID, "qualifiedArtifactId": ARTIFACT_ID,
         "zipBytes": ZIP_BYTES, "zipSha256": ZIP_SHA, "apkBytes": APK_BYTES, "apkSha256": APK_SHA,
         "apkVariant": "qualified-debug", "projectPath": project_path, "frontend": receipt,
+        "selectedShot": selected[0], "selectedShotDefinition": list(selected),
+        "captureIsolation": "one selected shot per fresh emulator",
         "externalLiveIdentityVerification": external_release_acceptance(),
         "preparedAt": now(), "publication": "not_performed",
     })
@@ -485,13 +493,97 @@ def capture_shots(project_path, review_locales):
     return shots
 
 
+def select_capture_shots(shots):
+    selected = os.environ.get("BSM_CAPTURE_SHOT", "")
+    require(selected in REMAINING_CAPTURE_SHOTS, "Select exactly one of the thirteen remaining capture names")
+    matches = [shot for shot in shots if shot[0] == selected]
+    require(len(matches) == 1, "Selected shot must match exactly one existing fifteen-shot route/profile definition")
+    return matches
+
+
+def host_memory_process_snapshot(tracked=None):
+    """Read only bounded resource fields; never process args, environment or general logs."""
+    snapshot = {"at": now(), "hostMemory": {}, "processes": [], "trackedEmulators": [], "cgroups": {}}
+    try:
+        allowed = {"MemTotal", "MemAvailable", "MemFree", "SwapTotal", "SwapFree"}
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            key, _, value = line.partition(":")
+            if key in allowed:
+                snapshot["hostMemory"][key] = value.strip()
+    except OSError as error:
+        snapshot["hostMemoryUnavailable"] = type(error).__name__
+    group_paths = set((tracked or {}).get("cgroups", {}))
+    try:
+        entries = sorted((path for path in Path("/proc").iterdir() if path.name.isdigit()),
+                         key=lambda path: int(path.name))[:2048]
+    except OSError as error:
+        entries = []
+        snapshot["processEnumerationUnavailable"] = type(error).__name__
+    for entry in entries:
+        try:
+            name = (entry / "comm").read_text().strip()
+            if not (name.startswith("qemu-system") or name in ("emulator", "adb")):
+                continue
+            stat_tail = (entry / "stat").read_text().rpartition(")")[2].split()
+            process = {"pid": int(entry.name), "name": name, "startTimeTicks": stat_tail[19]}
+            for line in (entry / "status").read_text().splitlines():
+                key, _, value = line.partition(":")
+                if key in ("State", "VmRSS", "VmHWM", "VmSize", "Threads"):
+                    process[key] = value.strip()
+            for line in (entry / "cgroup").read_text().splitlines():
+                if line.startswith("0::"):
+                    relative = line[3:]
+                    if relative.startswith("/") and ".." not in Path(relative).parts:
+                        process["cgroupV2"] = relative
+                        group_paths.add(relative)
+            snapshot["processes"].append(process)
+            if len(snapshot["processes"]) >= 8:
+                break
+        except (OSError, IndexError):
+            continue
+    current = {row["pid"]: row for row in snapshot["processes"]}
+    for row in (tracked or {}).get("processes", []):
+        if row["name"].startswith("qemu-system") or row["name"] == "emulator":
+            actual = current.get(row["pid"])
+            snapshot["trackedEmulators"].append({"pid": row["pid"], "expectedStartTimeTicks": row["startTimeTicks"],
+                "pidPathPresent": Path("/proc", str(row["pid"])).exists(),
+                "sameProcessStillPresent": bool(actual and actual["startTimeTicks"] == row["startTimeTicks"])})
+    for relative in sorted(group_paths)[:8]:
+        values = {}
+        for name in ("memory.current", "memory.max", "memory.peak", "memory.events", "memory.events.local"):
+            try:
+                values[name] = (Path("/sys/fs/cgroup") / relative.lstrip("/") / name).read_text()[:2000].strip()
+            except OSError as error:
+                values[name] = {"unavailable": type(error).__name__}
+        snapshot["cgroups"][relative] = values
+    return snapshot
+
+
+def emulator_exit_kernel_diagnostic(since):
+    # Read only matching emulator/QEMU OOM or segfault entries; no sudo or general log dump.
+    pattern = r"(?i)((out of memory|oom-kill|killed process|segfault).*(qemu|emulator)|(qemu|emulator).*(out of memory|oom-kill|killed process|segfault))"
+    try:
+        result = subprocess.run(["journalctl", "--kernel", "--boot", "--no-pager", "--quiet", "--lines=40",
+                                 "--output=short-iso", "--since=" + since, "--grep=" + pattern],
+                                capture_output=True, text=True, timeout=5, check=False)
+        return {"source": "accessible kernel journal, matching emulator/QEMU OOM/segfault lines only",
+                "returnCode": result.returncode, "matchingLines": result.stdout[-16000:],
+                "diagnosticStderr": result.stderr[-1000:], "scopeSince": since,
+                "attribution": "Cgroup oom_kill increments alone do not identify the victim; use kernel victim PID for attribution."}
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return {"unavailable": type(error).__name__, "scopeSince": since}
+
+
 def capture():
     revision, project_path = configuration()
+    shots = select_capture_shots(capture_shots(project_path, os.environ.get("BSM_CAPTURE_REVIEW_LOCALES", "true").lower() == "true"))
     require(APK.exists() and sha(APK.read_bytes()) == APK_SHA, "Prepared qualified APK changed or is missing")
     inputs = json.loads((OUT / "input-evidence.json").read_text(encoding="utf-8"))
     require(inputs["frontend"]["document"] == frontend_release_receipt(revision)["document"]
             and inputs["projectPath"] == project_path and inputs["nativeCommit"] == NATIVE_COMMIT,
             "Capture configuration differs from verified preparation")
+    require(inputs.get("selectedShot") == shots[0][0] and inputs.get("selectedShotDefinition") == list(shots[0]),
+            "Selected shot differs from verified preparation")
     devices = [line.split()[0] for line in command(["adb", "devices"]).splitlines()[1:]
                if re.fullmatch(r"emulator-\d+\s+device", line.strip())]
     require(len(devices) == 1, "Exactly one fresh emulator is required; physical devices are never selected")
@@ -522,8 +614,11 @@ def capture():
         "nativeMarkerSource": "unchanged qualified MainActivity", "browserOrJavascriptInjection": False,
         "systemBarsModified": False, "imagePixelsEdited": False,
     }
-    shots = capture_shots(project_path, os.environ.get("BSM_CAPTURE_REVIEW_LOCALES", "true").lower() == "true")
+    diagnostic_since = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
+    host_before = host_memory_process_snapshot()
     evidence = {"inputs": inputs, "environment": environment, "startedAt": now(),
+                "selectedShot": shots[0][0], "captureIsolation": "one selected shot per fresh emulator",
+                "crossRouteStabilityVerified": False, "hostAtStart": host_before,
                 "externalLiveIdentityVerification": external_release_acceptance(),
                 "screenshots": [], "visualApproval": "pending", "publication": "not_performed"}
     save("capture-evidence.json", evidence)
@@ -684,6 +779,9 @@ def capture():
                 record["emulatorStateAtFailure"] = "unavailable"
                 record["emulatorStateError"] = str(state_error)
             emulator_unavailable = record["emulatorStateAtFailure"] != "device"
+            record["hostAtFailure"] = host_memory_process_snapshot(host_before)
+            if emulator_unavailable:
+                record["emulatorExitKernelDiagnostic"] = emulator_exit_kernel_diagnostic(diagnostic_since)
             if not emulator_unavailable:
                 try:
                     crash_log = adb("logcat", "-b", "crash", "-d", "-t", "60", timeout=8)
@@ -700,7 +798,7 @@ def capture():
             evidence["captureStoppedReason"] = "emulator unavailable; remaining routes not attempted"
             save("capture-evidence.json", evidence)
             break
-    evidence.update({"finishedAt": now(),
+    evidence.update({"finishedAt": now(), "hostAtFinish": host_memory_process_snapshot(host_before),
                      "allRequestedFramesCaptured": len(evidence["screenshots"]) == len(shots)
                          and all(shot["status"] == "captured_draft" for shot in evidence["screenshots"]),
                      "allFramesStabilityVerified": all(shot.get("stabilityVerified") is True for shot in evidence["screenshots"])})
